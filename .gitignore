@@ -1,0 +1,4 @@
+exclude.local.txt
+.DS_Store
+*.zip
+*.pkg
