@@ -1,0 +1,72 @@
+#!/bin/bash
+# Runs as root after the installer puts its payload in
+# /Library/Application Support/Kevin's Plugins. Moves everything into the
+# signed-in user's own folders, so the updater (which runs as that user, with
+# no password) can replace plug-ins later:
+#   ~/Library/Audio/Plug-Ins/VST3/Kevin's Plugins/   VST3s (one folder in Live)
+#   ~/Library/Audio/Plug-Ins/Components/             AU-only plug-ins
+#   ~/Library/Application Support/Kevin's Plugins/   updater, uninstaller, state
+#   ~/Library/LaunchAgents/<label>.plist             runs the updater
+FOLDER="Kevin's Plugins"
+LABEL="com.kevinoneill.plugins.updater"
+SYS="/Library/Application Support/$FOLDER"
+
+U=$(stat -f %Su /dev/console)
+{ [ -z "$U" ] || [ "$U" = root ]; } && U="${USER:-$(id -un)}"
+UID_N=$(id -u "$U")
+H=$(dscl . -read "/Users/$U" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+[ -n "$H" ] || H="$HOME"
+as_user() { if [ "$(id -u)" = 0 ]; then sudo -u "$U" -H "$@"; else "$@"; fi; }
+
+APPSUP="$H/Library/Application Support/$FOLDER"
+PLUG="$H/Library/Audio/Plug-Ins"
+
+# Folders that earlier installers created as root would block the user.
+if [ "$(id -u)" = 0 ]; then
+  for d in "$H/Library/Audio" "$PLUG" "$PLUG/Components" "$PLUG/VST3" "$PLUG/VST3/$FOLDER" \
+           "$H/Library/Application Support" "$H/Library/LaunchAgents" "$H/Library/Logs" "$APPSUP"; do
+    [ -d "$d" ] && [ "$(stat -f %u "$d")" = 0 ] && chown "$U" "$d"
+  done
+fi
+
+# Earlier versions of this installer put plug-ins in /Library for all users.
+# Remove those, or Live would list each plug-in twice.
+rm -rf "/Library/Audio/Plug-Ins/VST3/$FOLDER"
+while IFS=$'\t' read -r kind name _; do
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._+-]*$ ]] || continue
+  case "$kind" in
+    vst3)      rm -rf "/Library/Audio/Plug-Ins/VST3/$name.vst3" ;;
+    component) rm -rf "/Library/Audio/Plug-Ins/Components/$name.component" ;;
+  esac
+done < "$SYS/dist/manifest.tsv"
+
+as_user mkdir -p "$APPSUP" "$PLUG/VST3/$FOLDER" "$PLUG/Components" "$H/Library/LaunchAgents" "$H/Library/Logs"
+as_user install -m 755 "$SYS/kp-update.sh" "$APPSUP/kp-update.sh"
+as_user install -m 755 "$SYS/Uninstall.command" "$APPSUP/Uninstall $FOLDER.command"
+as_user cp "$SYS/update.conf" "$APPSUP/update.conf"
+# Reinstalling always puts back exactly this installer's builds.
+as_user rm -f "$APPSUP/installed.tsv"
+as_user env KP_NO_NOTIFY=1 /bin/bash "$APPSUP/kp-update.sh" --from "$SYS/dist" >> "$H/Library/Logs/KevinsPlugins-updater.log" 2>&1
+
+PLIST="$H/Library/LaunchAgents/$LABEL.plist"
+as_user tee "$PLIST" >/dev/null <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$APPSUP/kp-update.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>StandardOutPath</key><string>$H/Library/Logs/KevinsPlugins-updater.log</string>
+  <key>StandardErrorPath</key><string>$H/Library/Logs/KevinsPlugins-updater.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+PL
+launchctl bootout "gui/$UID_N/$LABEL" >/dev/null 2>&1
+launchctl bootstrap "gui/$UID_N" "$PLIST" >/dev/null 2>&1 || true
+
+rm -rf "$SYS"
+killall -9 AudioComponentRegistrar >/dev/null 2>&1
+exit 0
